@@ -2,9 +2,10 @@ import argparse
 import configparser
 import os
 import sys
-from pathlib import Path
-from typing import Dict, Any, Optional
-from collections import deque
+from typing import Dict, Any
+import xml.etree.ElementTree as ET
+import urllib.request
+import urllib.error
 
 
 class ConfigError(Exception):
@@ -21,7 +22,7 @@ class DependencyAnalyzerConfig:
         self.default_config = {
             'analyzer': {
                 'package_name': 'requests',
-                'repository_url': 'https://pypi.org/simple/',
+                'repository_url': 'https://repo1.maven.org/maven2/',
                 'work_mode': 'remote',
                 'output_format': 'tree',
                 'max_depth': '3'
@@ -112,51 +113,115 @@ class DependencyAnalyzer:
         print(f"Максимальная глубина: {self.config['max_depth']}")
         print("-" * 50)
 
-        # Имитация анализа зависимостей
-        # В реальном приложении здесь была бы логика получения зависимостей
-        self._simulate_dependency_analysis()
+        self.process_dependency_analysis()
 
         self._output_results()
 
-    def _simulate_dependency_analysis(self):
-        """Имитация анализа зависимостей для демонстрации"""
-        # Примерные зависимости для демонстрации
-        sample_deps = {
-            'requests': ['urllib3', 'chardet', 'certifi', 'idna'],
-            'urllib3': ['brotli', 'pyOpenSSL', 'cryptography'],
-            'chardet': [],
-            'certifi': [],
-            'idna': [],
-            'brotli': [],
-            'pyOpenSSL': ['cryptography', 'six'],
-            'cryptography': ['cffi', 'setuptools'],
-            'six': [],
-            'cffi': ['pycparser'],
-            'setuptools': [],
-            'pycparser': []
-        }
+    def process_dependency_analysis(self):
+        """Анализ зависимостей"""
+        # GroupId корневого пакета берется из конфига
+        print(f"GroupID (из config.ini): {self.config['package_name']}")
+        print('Введите ArtifactId (например, spring-boot-starter)')
+        artifactId = input()
+        print('Введите версию пакета (например, 2.5.6)')
+        version = input()
 
-        def build_deps_tree(package, depth=0, max_depth=3):
-            tree = {package: {}}
-            queue = deque([(package, tree[package], 0)])
-
-            while queue:
-                package, node, depth = queue.popleft()
-
-                if depth >= max_depth:
-                    continue
-
-                deps = sample_deps.get(package, [])
-                for dep in deps:
-                    node[dep] = {}
-                    queue.append((dep, node[dep], depth + 1))
-
-            return tree
-
-        self.dependencies = build_deps_tree(
-            self.config['package_name'],
-            max_depth=self.config['max_depth']
+        self.dependencies = self.get_all_maven_dependencies(
+            artifactId, version, self.config['max_depth']
         )
+
+    def get_all_maven_dependencies(self, artifact_id: str, version: str, max_depth: int = 10):
+        """
+        Обходит зависимости Maven и строит дерево.
+        """
+        base_url = self.config['repository_url']
+
+        root_group_id = self.config['package_name']
+        root_group_path = root_group_id.replace('.', '/')
+
+        root_key = f"{root_group_id}:{artifact_id}:{version}"
+        tree = {root_key: {}}
+
+        # Стек для DFS (обхода в глубину)
+        # Формат: (artifactId, version, group_path, current_depth, node_to_fill)
+        # node_to_fill - это *ссылка* на словарь в `tree`, куда мы будем добавлять дочерние элементы
+        stack = [(artifact_id, version, root_group_path, 0, tree[root_key])]
+
+        # Множество для отслеживания посещенных зависимостей, чтобы избежать циклов
+        visited = set()
+
+        while stack:
+            current_artifact, current_version, current_group_path, current_depth, parent_node = stack.pop()
+
+            dependency_key = f"{current_group_path.replace('/', '.')}:{current_artifact}:{current_version}"
+
+            # Пропускаем, если уже обрабатывали или версия не определена
+            if dependency_key in visited or current_version == 'N/A':
+                continue
+            visited.add(dependency_key)
+
+            # Проверяем максимальную глубину
+            if current_depth >= max_depth:
+                print(
+                    f"Достигнута максимальная глубина {max_depth} для {dependency_key}")
+                continue
+
+            # Формируем URL к .pom файлу
+            pom_url = f"{base_url}/{current_group_path}/{current_artifact}/{current_version}/{current_artifact}-{current_version}.pom"
+            print(f"Анализ: {pom_url}")
+
+            try:
+                with urllib.request.urlopen(pom_url) as response:
+                    pom_content = response.read().decode('utf-8')
+
+                root = ET.fromstring(pom_content)
+                namespace = {'maven': 'http://maven.apache.org/POM/4.0.0'}
+
+                # Получаем зависимости обрабатываемого пакета
+                deps_elem = root.find('.//maven:dependencies', namespace)
+                if deps_elem:
+                    # Проходим по всем зависимостям
+                    for dep in deps_elem.findall('maven:dependency', namespace):
+                        group_id_elem = dep.find('maven:groupId', namespace)
+                        artifact_id_elem = dep.find(
+                            'maven:artifactId', namespace)
+                        version_elem = dep.find('maven:version', namespace)
+
+                        # Пропускаем тестовые зависимости
+                        scope_elem = dep.find('maven:scope', namespace)
+                        if scope_elem is not None and scope_elem.text == 'test':
+                            continue
+
+                        if group_id_elem is not None and artifact_id_elem is not None:
+                            dep_group = group_id_elem.text
+                            dep_artifact = artifact_id_elem.text
+                            dep_version = version_elem.text if version_elem.text is not None else 'N/A'
+
+                            # Создаем ключ для новой зависимости
+                            dep_key_str = f"{dep_group}:{dep_artifact}:{dep_version}"
+                            dep_group_path = dep_group.replace('.', '/')
+
+                            # Создаем новый пустой узел (словарь) для этой зависимости
+                            new_node = {}
+                            # Добавляем его в родительский узел
+                            parent_node[dep_key_str] = new_node
+
+                            # Добавляем эту зависимость в стек для дальнейшего обхода
+                            # new_node передается как будущий родитель
+                            stack.append(
+                                (dep_artifact, dep_version, dep_group_path, current_depth + 1, new_node))
+
+            except urllib.error.HTTPError as e:
+                print(
+                    f"Ошибка (HTTP): Не удалось загрузить {pom_url}: {e.code}")
+                # Добавляем ошибку в дерево для наглядности
+                parent_node[f"ОШИБКА (HTTP {e.code}): {dependency_key}"] = {}
+            except Exception as e:
+                print(f"Ошибка: Не удалось обработать {pom_url}: {e}")
+                parent_node[f"ОШИБКА ({type(e).__name__}): {dependency_key}"] = {
+                }
+
+        return tree  # Возвращаем полностью построенное дерево
 
     def _output_results(self):
         """Вывод результатов в указанном формате"""
@@ -184,30 +249,9 @@ class DependencyAnalyzer:
             if deps:
                 self._print_tree_node(deps, new_prefix)
 
-    def _print_list(self):
-        """Вывод в формате списка"""
-        print("Список зависимостей:")
-
-        def collect_deps(node, depth=0):
-            deps = []
-            for package, children in node.items():
-                deps.append((package, depth))
-                deps.extend(collect_deps(children, depth + 1))
-            return deps
-
-        all_deps = collect_deps(self.dependencies)
-        for package, depth in all_deps:
-            indent = "  " * depth
-            print(f"{indent}- {package}")
-
-    def _print_json(self):
-        """Вывод в JSON-подобном формате (упрощенный)"""
-        print("Зависимости в формате JSON:")
-        import json
-        print(json.dumps(self.dependencies, indent=2, ensure_ascii=False))
-
 
 def main():
+
     parser = argparse.ArgumentParser(
         description='Анализатор зависимостей пакетов')
     parser.add_argument('--config', '-c', default='config.ini',
