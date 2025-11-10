@@ -2,10 +2,12 @@ import argparse
 import configparser
 import os
 import sys
-from typing import Dict, Any
+import json
+from typing import Dict, Any, List, Tuple
 import xml.etree.ElementTree as ET
 import urllib.request
 import urllib.error
+import validators
 
 
 class ConfigError(Exception):
@@ -73,7 +75,7 @@ class DependencyAnalyzerConfig:
                 f"Недопустимый режим работы: {config_dict['work_mode']}. Допустимые значения: {valid_modes}")
 
         # Валидация output_format
-        valid_formats = ['tree', 'list', 'json']
+        valid_formats = ['ASCII_tree']
         if config_dict['output_format'] not in valid_formats:
             raise ConfigError(
                 f"Недопустимый формат вывода: {config_dict['output_format']}. Допустимые значения: {valid_formats}")
@@ -119,18 +121,25 @@ class DependencyAnalyzer:
 
     def process_dependency_analysis(self):
         """Анализ зависимостей"""
-        # GroupId корневого пакета берется из конфига
-        print(f"GroupID (из config.ini): {self.config['package_name']}")
-        print('Введите ArtifactId (например, spring-boot-starter)')
-        artifactId = input()
-        print('Введите версию пакета (например, 2.5.6)')
-        version = input()
+        if self.config['work_mode'] == 'remote':
+            if not validators.url(self.config['repository_url']):
+                print('URL репозитория имеет некорректный формат')
+                exit(-1)
+            # GroupId корневого пакета берется из конфига
+            print(f"GroupID (из config.ini): {self.config['package_name']}")
+            print('Введите ArtifactId (например, spring-boot-starter)')
+            artifactId = input()
+            print('Введите версию пакета (например, 2.5.6)')
+            version = input()
 
-        self.dependencies = self.get_all_maven_dependencies(
-            artifactId, version, self.config['max_depth']
-        )
+            self.dependencies = self.get_all_maven_dependencies(
+                artifactId, version, self.config['max_depth']
+            )
+        else:
+            graph = self._load_graph_data(self.config['repository_url'])
+            self.dependencies = self.get_all_local_dependencies(self.config['package_name'], graph, self.config['max_depth'])
 
-    def get_all_maven_dependencies(self, artifact_id: str, version: str, max_depth: int = 10):
+    def get_all_maven_dependencies(self, artifact_id: str, version: str, max_depth: int = 3):
         """
         Обходит зависимости Maven и строит дерево.
         """
@@ -158,7 +167,6 @@ class DependencyAnalyzer:
             # Пропускаем, если уже обрабатывали или версия не определена
             if dependency_key in visited or current_version == 'N/A':
                 continue
-            visited.add(dependency_key)
 
             # Проверяем максимальную глубину
             if current_depth >= max_depth:
@@ -205,7 +213,8 @@ class DependencyAnalyzer:
                             new_node = {}
                             # Добавляем его в родительский узел
                             parent_node[dep_key_str] = new_node
-
+                            
+                            visited.add(dependency_key)
                             # Добавляем эту зависимость в стек для дальнейшего обхода
                             # new_node передается как будущий родитель
                             stack.append(
@@ -222,15 +231,81 @@ class DependencyAnalyzer:
                 }
 
         return tree  # Возвращаем полностью построенное дерево
+    
+    def _load_graph_data(self, filepath: str):
+        print(f"Загрузка графа зависимостей из: {filepath}")
+        try:
+            with open(filepath, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except FileNotFoundError:
+            print(f"ОШИБКА: Файл не найден по пути {filepath}")
+            exit(-1)
+        except json.JSONDecodeError:
+            print(f"ОШИБКА: Неверный формат JSON в файле {filepath}")
+            exit(-1)
+        except Exception as e:
+            print(f"ОШИБКА при загрузке файла: {e}")
+            exit(-1)
+    
+    def get_all_local_dependencies(self, root_package: str, graph: dict, max_depth: int = 3):
+        if root_package not in graph:
+            return {root_package: {"ОШИБКА": "Пакет не найден в графе."}}
+        
+        root_key = root_package
+        tree: Dict[str, Any] = {root_key: {}}
+
+        # Стек для DFS (обхода в глубину)
+        # Формат: (package_name, current_depth, node_to_fill)
+        # node_to_fill - это ссылка на словарь в tree, куда мы будем добавлять дочерние элементы
+        stack: List[Tuple[str, int, Dict[str, Any]]] = [(root_package, 0, tree[root_key])]
+
+        visited = set()
+
+        print(f"--- Начинаем обход зависимостей для {root_package} ---")
+
+        while stack:
+            current_package, current_depth, parent_node = stack.pop()
+            
+            print(f"{'  ' * current_depth}Анализ: {current_package} (глубина {current_depth})")
+
+            # Проверяем максимальную глубину
+            if current_depth >= max_depth:
+                print(f"{'  ' * current_depth}Достигнута максимальная глубина {max_depth} для {current_package}")
+                continue
+
+            # Получаем прямые зависимости из загруженного графа
+            dependencies = graph.get(current_package, [])
+            
+            for dep_package in dependencies:
+                # Ключ новой зависимости - это просто ее имя
+                dep_key_str = dep_package
+                
+                # Обнаружение цикла или повторного узла в графе
+                if dep_key_str in visited:
+                    # Цикл или уже обработанный узел. Добавляем его в дерево, но не обходим.
+                    print(f"{'  ' * (current_depth + 1)}--> {dep_key_str} (ПОВТОР/ЦИКЛ: пропуск обхода)")
+                    continue
+
+                # Создаем новый пустой узел (словарь) для этой зависимости
+                new_node: Dict[str, Any] = {}
+                # Добавляем его в родительский узел
+                parent_node[dep_key_str] = new_node
+                
+                # Добавляем в visited и помещаем в стек для дальнейшего обхода
+                visited.add(dep_key_str)
+                stack.append(
+                    (dep_package, current_depth + 1, new_node)
+                )
+
+        return tree # Возвращаем полностью построенное дерево
 
     def _output_results(self):
         """Вывод результатов в указанном формате"""
-        if self.config['output_format'] == 'tree':
+        if self.config['output_format'] == 'ASCII_tree':
             self._print_tree()
-        elif self.config['output_format'] == 'list':
-            self._print_list()
         else:
-            self._print_json()
+            print('Некорректный формат вывода')
+            exit(-1)
 
     def _print_tree(self):
         """Вывод в формате ASCII-дерева"""
@@ -287,13 +362,13 @@ def main():
     except ConfigError as e:
         print(f"Ошибка конфигурации: {e}")
         print("Используйте --create-config для создания файла конфигурации по умолчанию")
-        sys.exit(1)
+        sys.exit(-1)
     except KeyboardInterrupt:
         print("\nПрограмма прервана пользователем")
-        sys.exit(1)
+        sys.exit(-1)
     except Exception as e:
         print(f"Неожиданная ошибка: {e}")
-        sys.exit(1)
+        sys.exit(-1)
 
 
 if __name__ == "__main__":
