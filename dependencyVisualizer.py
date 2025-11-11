@@ -26,7 +26,7 @@ class DependencyAnalyzerConfig:
                 'package_name': 'requests',
                 'repository_url': 'https://repo1.maven.org/maven2/',
                 'work_mode': 'remote',
-                'output_format': 'tree',
+                'output_format': 'ASCII_tree',
                 'max_depth': '3'
             }
         }
@@ -64,7 +64,7 @@ class DependencyAnalyzerConfig:
             'package_name': analyzer_section['package_name'],
             'repository_url': analyzer_section['repository_url'],
             'work_mode': analyzer_section['work_mode'],
-            'output_format': analyzer_section.get('output_format', 'tree'),
+            'output_format': analyzer_section.get('output_format', 'ASCII_tree'),
             'max_depth': int(analyzer_section.get('max_depth', 3))
         }
 
@@ -75,7 +75,7 @@ class DependencyAnalyzerConfig:
                 f"Недопустимый режим работы: {config_dict['work_mode']}. Допустимые значения: {valid_modes}")
 
         # Валидация output_format
-        valid_formats = ['ASCII_tree']
+        valid_formats = ['ASCII_tree', 'PlantUML']
         if config_dict['output_format'] not in valid_formats:
             raise ConfigError(
                 f"Недопустимый формат вывода: {config_dict['output_format']}. Допустимые значения: {valid_formats}")
@@ -405,6 +405,8 @@ class DependencyAnalyzer:
         """Вывод результатов в указанном формате"""
         if self.config['output_format'] == 'ASCII_tree':
             self._print_tree()
+        elif self.config['output_format'] == 'PlantUML':
+            self._print_plantuml()
         else:
             print('Некорректный формат вывода')
             exit(-1)
@@ -425,6 +427,68 @@ class DependencyAnalyzer:
             new_prefix = prefix + ("    " if i == len(items) - 1 else "│   ")
             if deps:
                 self._print_tree_node(deps, new_prefix)
+
+    def _print_plantuml(self):
+        """
+        Вывод графа зависимостей в формате PlantUML.
+        Этот метод "сплющивает" дерево в граф, 
+        показывая уникальные связи.
+        """
+        print("Диаграмма PlantUML:")
+        print("(Скопируйте этот код в PlantUML-редактор, например, https://www.planttext.com/)")
+        print("-" * 50)
+        print("@startuml")
+        print("skinparam componentStyle uml2") # Используем стиль компонентов
+
+        # Множество для отслеживания уже напечатанных связей
+        # (чтобы избежать дублирования, если на один пакет ссылаются из разных веток)
+        printed_relations = set()
+
+        # Начинаем рекурсивный обход с корня
+        for root_package, children in self.dependencies.items():
+            # Объявляем корневой компонент
+            print(f'\n  component "{root_package}"')
+            
+            # Запускаем рекурсию для его дочерних элементов
+            self._print_plantuml_node(
+                root_package, children, printed_relations
+            )
+
+        print("@enduml")
+        print("-" * 50)
+
+    def _print_plantuml_node(self, parent_name: str, children_node: Dict, printed_relations: set):
+        """
+        Рекурсивный помощник для генерации связей PlantUML.
+
+        :param parent_name: Имя родительского пакета (компонента)
+        :param children_node: Словарь его прямых зависимостей
+        :param printed_relations: Множество для отслеживания связей
+        """
+        if not children_node:
+            return
+
+        for child_name, grand_children_node in children_node.items():
+            
+            # Мы используем кавычки, чтобы PlantUML
+            # корректно обработал имена с ':', '-' и т.д.
+            parent_clean = f'"{parent_name}"'
+            child_clean = f'"{child_name}"'
+
+            # Ключ связи, чтобы проверять на дубликаты
+            relation_key = (parent_clean, child_clean)
+
+            if relation_key not in printed_relations:
+                # Печатаем связь "Родитель --> Потомок"
+                print(f"  {parent_clean} --> {child_clean}")
+                printed_relations.add(relation_key)
+
+            # Рекурсивно уходим вглубь
+            if grand_children_node:
+                # Теперь 'child_name' становится родителем
+                self._print_plantuml_node(
+                    child_name, grand_children_node, printed_relations
+                )
 
 
 def main():
