@@ -69,7 +69,7 @@ class DependencyAnalyzerConfig:
         }
 
         # Валидация work_mode
-        valid_modes = ['remote', 'local']
+        valid_modes = ['remote', 'local', 'local_reverse']
         if config_dict['work_mode'] not in valid_modes:
             raise ConfigError(
                 f"Недопустимый режим работы: {config_dict['work_mode']}. Допустимые значения: {valid_modes}")
@@ -135,9 +135,12 @@ class DependencyAnalyzer:
             self.dependencies = self.get_all_maven_dependencies(
                 artifactId, version, self.config['max_depth']
             )
-        else:
+        elif self.config['work_mode'] == 'local':
             graph = self._load_graph_data(self.config['repository_url'])
             self.dependencies = self.get_all_local_dependencies(self.config['package_name'], graph, self.config['max_depth'])
+        elif self.config['work_mode'] == 'local_reverse':
+            graph = self._load_graph_data(self.config['repository_url'])
+            self.dependencies = self.get_all_reverse_dependencies(self.config['package_name'], graph, self.config['max_depth'])
 
     def get_all_maven_dependencies(self, artifact_id: str, version: str, max_depth: int = 3):
         """
@@ -257,7 +260,7 @@ class DependencyAnalyzer:
         # Стек для DFS (обхода в глубину)
         # Формат: (package_name, current_depth, node_to_fill)
         # node_to_fill - это ссылка на словарь в tree, куда мы будем добавлять дочерние элементы
-        stack: List[Tuple[str, int, Dict[str, Any]]] = [(root_package, 0, tree[root_key])]
+        stack = [(root_package, 0, tree[root_key])]
 
         visited = set()
 
@@ -298,6 +301,105 @@ class DependencyAnalyzer:
                 )
 
         return tree # Возвращаем полностью построенное дерево
+
+    def _invert_graph(self, graph: Dict[str, List[str]]) -> Dict[str, List[str]]:
+        """
+        Инвертирует граф зависимостей. 
+        В исходном графе: A -> [B] (A зависит от B)
+        В инвертированном: B -> [A] (B используется A)
+        """
+        inverted_graph = {pkg: [] for pkg in graph}
+        
+        # Убедимся, что все пакеты, упомянутые как зависимости, 
+        # также присутствуют в качестве ключей в инвертированном графе
+        all_packages = set(graph.keys())
+        for dependencies in graph.values():
+            all_packages.update(dependencies)
+
+        # Инициализируем все узлы в инвертированном графе
+        for pkg in all_packages:
+            if pkg not in inverted_graph:
+                inverted_graph[pkg] = []
+
+        # Инвертируем связи
+        for consumer, dependencies in graph.items():
+            for dependency in dependencies:
+                # consumer зависит от dependency.
+                # В инвертированном графе dependency является потребителем для consumer.
+                # То есть dependency является "обратной зависимостью" для consumer.
+                # dependency -> [consumer]
+                inverted_graph[dependency].append(consumer)
+
+        return inverted_graph
+
+    def get_all_reverse_dependencies(self, root_package: str, graph: dict, max_depth: int = 3) -> Dict[str, Any]:
+        """
+        Обходит инвертированный граф зависимостей и строит дерево.
+        """
+        # 1. Инвертируем исходный граф
+        reverse_graph = self._invert_graph(graph)
+
+        if root_package not in reverse_graph:
+            return {root_package: {"ОШИБКА": "Пакет не найден в графе потребителей."}}
+
+        root_key = root_package
+        # Дерево теперь показывает, кто использует root_package
+        tree = {root_key: {}}
+
+        # Стек для DFS (обхода в глубину)
+        # Формат: (package_name, current_depth, node_to_fill)
+        stack = [(root_package, 0, tree[root_key])]
+
+        # Множество для отслеживания посещенных узлов, чтобы избежать циклов
+        # (обратные циклы также возможны, например A->B и B->A)
+        visited = set()
+        
+        print(f"--- Начинаем обход ОБРАТНЫХ зависимостей для {root_package} ---")
+
+        while stack:
+            current_package, current_depth, parent_node = stack.pop()
+            
+            if current_package in visited and current_package != root_package:
+                # Если текущий узел уже был посещен в какой-либо ветке, 
+                # мы можем считать это циклом в контексте обхода всего графа,
+                # или же это просто повтор, который мы не хотим обходить заново.
+                # Для дерева потребителей лучше не добавлять его в стек повторно.
+                # Продолжаем, но узел, который мы обрабатывали, уже был в стеке 
+                # и мы его обходим. Нам нужно проверять, не был ли уже добавлен 
+                # потребитель в родительский узел.
+                pass 
+
+            print(f"{'  ' * current_depth}Потребитель: {current_package} (глубина {current_depth})")
+
+            # Проверяем максимальную глубину
+            if current_depth >= max_depth:
+                print(f"{'  ' * current_depth}Достигнута максимальная глубина {max_depth} для {current_package}")
+                continue
+
+            # Получаем прямых потребителей из инвертированного графа
+            consumers = reverse_graph.get(current_package, [])
+            
+            for consumer_package in consumers:
+                consumer_key_str = consumer_package
+                
+                # Обнаружение цикла. Поскольку мы строим дерево, 
+                # мы проверяем, не вернет ли нас этот потребитель к корню или уже посещенному узлу.
+                if consumer_key_str in visited:
+                    print(f"{'  ' * (current_depth + 1)}--> {consumer_key_str} (ЦИКЛ/ПОВТОР: пропуск обхода)")
+                    continue
+
+                # Создаем новый пустой узел (словарь) для этого потребителя
+                new_node = {}
+                # Добавляем его в родительский узел
+                parent_node[consumer_key_str] = new_node
+                
+                # Добавляем в visited и помещаем в стек для дальнейшего обхода
+                visited.add(consumer_key_str)
+                stack.append(
+                    (consumer_package, current_depth + 1, new_node)
+                )
+
+        return tree
 
     def _output_results(self):
         """Вывод результатов в указанном формате"""
